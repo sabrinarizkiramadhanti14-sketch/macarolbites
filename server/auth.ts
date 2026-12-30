@@ -1,17 +1,20 @@
 import crypto from 'crypto';
 import type { Request, Response, NextFunction } from 'express';
+import {
+  deleteSessionRecord,
+  findSessionRecord,
+  loadDatabase,
+  saveSessionRecord,
+} from './store.ts';
 import type { PublicUser, UserRecord, UserRole } from './types.ts';
 
-const EPHEMERAL_SECRET = crypto.randomBytes(32).toString('hex');
 const SESSION_COOKIE_NAME = 'mk_session';
 const SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 30; // 30 hari (permanen sampai logout)
 
-function getSessionSecret(): string {
-  const envSecret = process.env.SESSION_SECRET?.trim();
-  return envSecret && envSecret.length >= 16 ? envSecret : EPHEMERAL_SECRET;
-}
-
-export function hashPassword(password: string, existingSalt?: string): { hash: string; salt: string } {
+export function hashPassword(
+  password: string,
+  existingSalt?: string,
+): { hash: string; salt: string } {
   const salt = existingSalt || crypto.randomBytes(16).toString('hex');
   const hash = crypto.scryptSync(password, salt, 64).toString('hex');
   return { hash, salt };
@@ -32,59 +35,29 @@ export function hashToken(token: string): string {
   return crypto.createHash('sha256').update(token).digest('hex');
 }
 
-export interface SessionPayload {
-  sub: string;
-  role: UserRole;
-  exp: number;
-}
-
-function base64UrlEncode(input: string): string {
-  return Buffer.from(input, 'utf8').toString('base64url');
-}
-
-function base64UrlDecode(input: string): string {
-  return Buffer.from(input, 'base64url').toString('utf8');
-}
-
-export function createSessionToken(userId: string, role: UserRole): string {
-  const payload: SessionPayload = {
-    sub: userId,
+export async function createSession(userId: string, role: UserRole): Promise<string> {
+  const rawToken = crypto.randomBytes(32).toString('base64url');
+  const now = new Date();
+  const expiresAt = new Date(now.getTime() + SESSION_TTL_MS);
+  await saveSessionRecord({
+    tokenHash: hashToken(rawToken),
+    userId,
     role,
-    exp: Date.now() + SESSION_TTL_MS,
-  };
-  const encoded = base64UrlEncode(JSON.stringify(payload));
-  const signature = crypto
-    .createHmac('sha256', getSessionSecret())
-    .update(encoded)
-    .digest('base64url');
-  return `${encoded}.${signature}`;
+    createdAt: now.toISOString(),
+    expiresAt: expiresAt.toISOString(),
+  });
+  return rawToken;
 }
 
-export function verifySessionToken(token: string): SessionPayload | null {
-  try {
-    const parts = token.split('.');
-    if (parts.length !== 2) return null;
-    const [encoded, signature] = parts;
-    const expected = crypto
-      .createHmac('sha256', getSessionSecret())
-      .update(encoded)
-      .digest('base64url');
-    const sigBuf = Buffer.from(signature, 'utf8');
-    const expBuf = Buffer.from(expected, 'utf8');
-    if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
-      return null;
-    }
-    const payload = JSON.parse(base64UrlDecode(encoded)) as SessionPayload;
-    if (!payload.sub || !payload.role || typeof payload.exp !== 'number') return null;
-    if (Date.now() > payload.exp) return null;
-    return payload;
-  } catch {
-    return null;
-  }
+export async function revokeSession(req: Request): Promise<void> {
+  const { token } = extractSessionToken(req);
+  if (!token) return;
+  await deleteSessionRecord(hashToken(token)).catch(() => {});
 }
 
 export function setSessionCookie(req: Request, res: Response, token: string): void {
   const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
+  const isVercel = process.env.VERCEL === '1' || Boolean(process.env.VERCEL_ENV);
   const maxAgeSeconds = Math.floor(SESSION_TTL_MS / 1000);
   const parts = [
     `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
@@ -92,8 +65,10 @@ export function setSessionCookie(req: Request, res: Response, token: string): vo
     'HttpOnly',
     `Max-Age=${maxAgeSeconds}`,
   ];
-  if (isHttps) {
+  if (isHttps && !isVercel) {
     parts.push('Secure', 'SameSite=None', 'Partitioned');
+  } else if (isHttps) {
+    parts.push('Secure', 'SameSite=Lax');
   } else {
     parts.push('SameSite=Lax');
   }
@@ -102,14 +77,17 @@ export function setSessionCookie(req: Request, res: Response, token: string): vo
 
 export function clearSessionCookie(req: Request, res: Response): void {
   const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
+  const isVercel = process.env.VERCEL === '1' || Boolean(process.env.VERCEL_ENV);
   const parts = [
     `${SESSION_COOKIE_NAME}=`,
     'Path=/',
     'HttpOnly',
     'Max-Age=0',
   ];
-  if (isHttps) {
+  if (isHttps && !isVercel) {
     parts.push('Secure', 'SameSite=None', 'Partitioned');
+  } else if (isHttps) {
+    parts.push('Secure', 'SameSite=Lax');
   } else {
     parts.push('SameSite=Lax');
   }
@@ -154,7 +132,9 @@ export function verifyCsrfForCookieMutation(req: Request): boolean {
   if (!origin) return false;
   try {
     const originHost = new URL(origin).host;
-    const forwardedHost = (req.headers['x-forwarded-host'] as string | undefined)?.split(',')[0]?.trim();
+    const forwardedHost = (req.headers['x-forwarded-host'] as string | undefined)
+      ?.split(',')[0]
+      ?.trim();
     const host = forwardedHost || req.headers.host;
     return Boolean(host && originHost === host);
   } catch {
@@ -187,54 +167,81 @@ export interface AuthedRequest extends Request {
   authViaCookie?: boolean;
 }
 
-export function createAuthMiddleware(getUserById: (id: string) => UserRecord | undefined) {
-  const resolveUser = (req: AuthedRequest): PublicUser | null => {
-    const { token, viaCookie } = extractSessionToken(req);
-    if (!token) return null;
-    const payload = verifySessionToken(token);
-    if (!payload) return null;
-    const user = getUserById(payload.sub);
-    if (!user) return null;
-    req.authViaCookie = viaCookie;
-    return toPublicUser(user);
-  };
+async function resolveUser(req: AuthedRequest): Promise<PublicUser | null> {
+  const { token, viaCookie } = extractSessionToken(req);
+  if (!token) return null;
+  const session = await findSessionRecord(hashToken(token));
+  if (!session) return null;
+  const db = await loadDatabase();
+  const user = db.users.find((u) => u.id === session.userId);
+  if (!user) return null;
+  req.authViaCookie = viaCookie;
+  return toPublicUser(user);
+}
 
+export function createAuthMiddleware() {
   const optionalAuth = (req: AuthedRequest, _res: Response, next: NextFunction) => {
-    const user = resolveUser(req);
-    if (user) req.authUser = user;
-    next();
+    resolveUser(req)
+      .then((user) => {
+        if (user) req.authUser = user;
+        next();
+      })
+      .catch((err) => {
+        console.error('[auth] optionalAuth error:', err);
+        next();
+      });
   };
 
   const requireAuth = (req: AuthedRequest, res: Response, next: NextFunction) => {
-    const user = resolveUser(req);
-    if (!user) {
-      res.status(401).json({ error: 'Silakan masuk terlebih dahulu untuk melanjutkan.' });
-      return;
-    }
-    if (req.authViaCookie && !verifyCsrfForCookieMutation(req)) {
-      res.status(403).json({ error: 'Permintaan tidak dapat diverifikasi. Muat ulang halaman dan coba lagi.' });
-      return;
-    }
-    req.authUser = user;
-    next();
+    resolveUser(req)
+      .then((user) => {
+        if (!user) {
+          res.status(401).json({ error: 'Silakan masuk terlebih dahulu untuk melanjutkan.' });
+          return;
+        }
+        if (req.authViaCookie && !verifyCsrfForCookieMutation(req)) {
+          res
+            .status(403)
+            .json({ error: 'Permintaan tidak dapat diverifikasi. Muat ulang halaman dan coba lagi.' });
+          return;
+        }
+        req.authUser = user;
+        next();
+      })
+      .catch((err) => {
+        console.error('[auth] requireAuth error:', err);
+        res.status(503).json({
+          error: 'Gagal memverifikasi sesi pengguna. Pastikan koneksi database aktif.',
+        });
+      });
   };
 
   const requireAdmin = (req: AuthedRequest, res: Response, next: NextFunction) => {
-    const user = resolveUser(req);
-    if (!user) {
-      res.status(401).json({ error: 'Silakan masuk sebagai admin terlebih dahulu.' });
-      return;
-    }
-    if (req.authViaCookie && !verifyCsrfForCookieMutation(req)) {
-      res.status(403).json({ error: 'Permintaan admin tidak dapat diverifikasi.' });
-      return;
-    }
-    if (user.role !== 'admin') {
-      res.status(403).json({ error: 'Akses ditolak. Halaman ini khusus untuk Admin/Reseller.' });
-      return;
-    }
-    req.authUser = user;
-    next();
+    resolveUser(req)
+      .then((user) => {
+        if (!user) {
+          res.status(401).json({ error: 'Silakan masuk sebagai admin terlebih dahulu.' });
+          return;
+        }
+        if (req.authViaCookie && !verifyCsrfForCookieMutation(req)) {
+          res
+            .status(403)
+            .json({ error: 'Permintaan admin tidak dapat diverifikasi. Muat ulang halaman.' });
+          return;
+        }
+        if (user.role !== 'admin') {
+          res.status(403).json({ error: 'Akses ditolak. Halaman ini khusus untuk Admin/Reseller.' });
+          return;
+        }
+        req.authUser = user;
+        next();
+      })
+      .catch((err) => {
+        console.error('[auth] requireAdmin error:', err);
+        res.status(503).json({
+          error: 'Gagal memverifikasi akses admin. Pastikan koneksi database aktif.',
+        });
+      });
   };
 
   return { optionalAuth, requireAuth, requireAdmin };

@@ -14,6 +14,14 @@ export interface UserRecord {
   updatedAt: string;
 }
 
+export interface SessionRecord {
+  tokenHash: string;
+  userId: string;
+  role: UserRole;
+  expiresAt: string;
+  createdAt: string;
+}
+
 export interface PublicUser {
   id: string;
   email: string;
@@ -186,10 +194,20 @@ export interface NotificationRecord {
   createdAt: string;
 }
 
+export interface MediaFileRecord {
+  filename: string;
+  mimeType: string;
+  sizeBytes: number;
+  data: Buffer;
+  isPaymentProof: boolean;
+  ownerUserId?: string | null;
+}
+
 export interface DatabaseSchema {
   version: number;
   adminSetupClaimed: boolean;
   users: UserRecord[];
+  sessions?: SessionRecord[];
   addresses: AddressRecord[];
   categories: CategoryRecord[];
   products: ProductRecord[];

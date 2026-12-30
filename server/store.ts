@@ -1,175 +1,276 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
-import type { DatabaseSchema, ProductRecord, CategoryRecord } from './types.ts';
+import {
+  isPostgresConfigured,
+  pgCheckHealth,
+  pgCreateSession,
+  pgDeleteMediaFile,
+  pgDeleteSession,
+  pgFindSession,
+  pgLoadDatabase,
+  pgMutateDatabase,
+  pgReadMediaFile,
+  pgSaveMediaFile,
+} from './pg.ts';
+import { buildInitialSeed } from './seed.ts';
+import type { DatabaseSchema, MediaFileRecord, SessionRecord } from './types.ts';
 
 export const DATA_DIR = path.resolve(process.cwd(), 'data');
 export const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
 const DB_FILE = path.join(DATA_DIR, 'db.json');
 
-// Exact generated image paths from Phase 1
-const IMG_CLASSIC = '/src/assets/images/risol_classic_cut_1798246363878.jpg';
-const IMG_CHEESY = '/src/assets/images/risol_cheesy_pull_1798246364296.jpg';
-const IMG_MIXBOX = '/src/assets/images/risol_mix_box_1798246364959.jpg';
-const IMG_SAUCES = '/src/assets/images/addons_dipping_sauces_1798246365157.jpg';
-const IMG_DESSERTS = '/src/assets/images/dessert_box_trio_1798246365934.jpg';
+export function isVercelRuntime(): boolean {
+  return process.env.VERCEL === '1' || Boolean(process.env.VERCEL_ENV);
+}
 
-function ensureDirs(): void {
+export function getStorageMode(): 'postgresql' | 'local' | 'unconfigured_vercel' {
+  if (isPostgresConfigured()) return 'postgresql';
+  if (isVercelRuntime()) return 'unconfigured_vercel';
+  return 'local';
+}
+
+const MIME_BY_EXT: Record<string, string> = {
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.png': 'image/png',
+  '.webp': 'image/webp',
+};
+
+function ensureLocalDirs(): void {
   if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
   if (!fs.existsSync(UPLOADS_DIR)) fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 }
 
-function buildInitialSeed(): DatabaseSchema {
-  const now = new Date().toISOString();
+let cachedLocalDb: DatabaseSchema | null = null;
+let localWriteQueue: Promise<unknown> = Promise.resolve();
 
-  const categories: CategoryRecord[] = [
-    { id: 'cat-risol', slug: 'risol-macalognese', name: 'RISOL MACALOGNESE', sortOrder: 1, createdAt: now },
-    { id: 'cat-addons', slug: 'add-ons', name: 'ADD-ONS', sortOrder: 2, createdAt: now },
-    { id: 'cat-dessert', slug: 'dessert', name: 'DESSERT', sortOrder: 3, createdAt: now },
-  ];
-
-  const makeProduct = (
-    id: string,
-    categoryId: string,
-    slug: string,
-    name: string,
-    price: number,
-    stock: number,
-    sortOrder: number,
-    imageUrl: string,
-    altText: string,
-    cropPreset: ProductRecord['images'][number]['cropPreset'],
-    isFeatured = false,
-  ): ProductRecord => ({
-    id,
-    categoryId,
-    slug,
-    name,
-    price,
-    description: 'Deskripsi produk dapat diperbarui oleh Admin melalui Dashboard MacarolbitesKU.',
-    stock,
-    isFeatured,
-    isActive: true,
-    sortOrder,
-    images: [
-      {
-        id: `img-${id}-1`,
-        productId: id,
-        url: imageUrl,
-        altText,
-        isPrimary: true,
-        sortOrder: 0,
-        cropPreset,
-        createdAt: now,
-      },
-    ],
-    variants: [],
-    createdAt: now,
-    updatedAt: now,
-  });
-
-  const products: ProductRecord[] = [
-    // RISOL MACALOGNESE (Exact names & prices)
-    makeProduct('prod-risol-original', 'cat-risol', 'original-10-pcs', 'Original 10 pcs', 45000, 30, 1, IMG_CLASSIC, 'Risol Macalognese Original 10 pcs', 'default', true),
-    makeProduct('prod-risol-spicy', 'cat-risol', 'spicy-10-pcs', 'Spicy 10 pcs', 45000, 25, 2, IMG_CLASSIC, 'Risol Macalognese Spicy 10 pcs', 'default', false),
-    makeProduct('prod-risol-meat', 'cat-risol', 'meat-10-pcs', 'Meat 10 pcs', 55000, 20, 3, IMG_CLASSIC, 'Risol Macalognese Meat 10 pcs', 'default', false),
-    makeProduct('prod-risol-cheesy', 'cat-risol', 'cheesy-10-pcs', 'Cheesy 10 pcs', 75000, 18, 4, IMG_CHEESY, 'Risol Macalognese Cheesy 10 pcs', 'default', true),
-    makeProduct('prod-risol-carbonara', 'cat-risol', 'carbonara-10-pcs', 'Carbonara 10 pcs', 75000, 18, 5, IMG_CHEESY, 'Risol Macalognese Carbonara 10 pcs', 'default', true),
-    makeProduct('prod-risol-garlic', 'cat-risol', 'creamy-garlic-sauce-10-pcs', 'Creamy Garlic Sauce 10 pcs', 80000, 15, 6, IMG_CHEESY, 'Risol Macalognese Creamy Garlic Sauce 10 pcs', 'default', false),
-    makeProduct('prod-risol-mixbox', 'cat-risol', 'mix-box-all-variant-10-pcs', 'Mix Box All Variant 10 pcs', 65000, 24, 7, IMG_MIXBOX, 'Risol Macalognese Mix Box All Variant 10 pcs', 'default', true),
-
-    // ADD-ONS (Exact names & prices)
-    makeProduct('prod-addon-cheese', 'cat-addons', 'extra-cheese-sauce', 'Extra Cheese Sauce', 5000, 60, 8, IMG_SAUCES, 'Extra Cheese Sauce', 'tl', false),
-    makeProduct('prod-addon-spicy-mayo', 'cat-addons', 'spicy-mayo', 'Spicy Mayo', 5000, 60, 9, IMG_SAUCES, 'Spicy Mayo', 'tr', false),
-    makeProduct('prod-addon-bolognese', 'cat-addons', 'extra-bolognese-sauce', 'Extra Bolognese Sauce', 7000, 50, 10, IMG_SAUCES, 'Extra Bolognese Sauce', 'bl', false),
-    makeProduct('prod-addon-chili-oil', 'cat-addons', 'chili-oil', 'Chili Oil', 4000, 70, 11, IMG_SAUCES, 'Chili Oil', 'br', false),
-
-    // DESSERT (Exact names & prices)
-    makeProduct('prod-dessert-strawberry', 'cat-dessert', 'strawberry-cheesecake', 'Strawberry Cheesecake', 25000, 20, 12, IMG_DESSERTS, 'Strawberry Cheesecake', 'left', true),
-    makeProduct('prod-dessert-chocolate', 'cat-dessert', 'chocolate-dessert-box', 'Chocolate Dessert Box', 23000, 20, 13, IMG_DESSERTS, 'Chocolate Dessert Box', 'center', false),
-    makeProduct('prod-dessert-tiramisu', 'cat-dessert', 'tiramisu-dessert-box', 'Tiramisu Dessert Box', 20000, 20, 14, IMG_DESSERTS, 'Tiramisu Dessert Box', 'right', true),
-  ];
-
-  return {
-    version: 1,
-    adminSetupClaimed: false,
-    users: [],
-    addresses: [],
-    categories,
-    products,
-    wishlists: [],
-    cartItems: [],
-    orders: [],
-    notifications: [],
-    bankAccount: {
-      bankName: 'Bank Transfer (Atur di Dashboard Admin)',
-      accountNumber: 'Belum dikonfigurasi',
-      accountHolder: 'MacarolbitesKU',
-    },
-  };
-}
-
-let cachedDb: DatabaseSchema | null = null;
-let writeQueue: Promise<unknown> = Promise.resolve();
-
-export function loadDatabase(): DatabaseSchema {
-  if (cachedDb) return cachedDb;
-  ensureDirs();
+function loadLocalDatabase(): DatabaseSchema {
+  if (cachedLocalDb) return cachedLocalDb;
+  ensureLocalDirs();
   if (!fs.existsSync(DB_FILE)) {
-    cachedDb = buildInitialSeed();
-    persistSync(cachedDb);
-    return cachedDb;
+    cachedLocalDb = buildInitialSeed();
+    persistLocalSync(cachedLocalDb);
+    return cachedLocalDb;
   }
   try {
     const raw = fs.readFileSync(DB_FILE, 'utf8');
     const parsed = JSON.parse(raw) as DatabaseSchema;
     if (!parsed || !Array.isArray(parsed.products)) {
-      cachedDb = buildInitialSeed();
-      persistSync(cachedDb);
-      return cachedDb;
+      cachedLocalDb = buildInitialSeed();
+      persistLocalSync(cachedLocalDb);
+      return cachedLocalDb;
     }
-    cachedDb = parsed;
-    return cachedDb;
+    if (!Array.isArray(parsed.sessions)) parsed.sessions = [];
+    cachedLocalDb = parsed;
+    return cachedLocalDb;
   } catch (err) {
-    console.error('[store] Gagal membaca database, membuat salinan baru:', err);
-    cachedDb = buildInitialSeed();
-    persistSync(cachedDb);
-    return cachedDb;
+    console.error('[store] Gagal membaca database lokal, membuat salinan baru:', err);
+    cachedLocalDb = buildInitialSeed();
+    persistLocalSync(cachedLocalDb);
+    return cachedLocalDb;
   }
 }
 
-function persistSync(db: DatabaseSchema): void {
-  ensureDirs();
+function persistLocalSync(db: DatabaseSchema): void {
+  ensureLocalDirs();
   const tmpFile = `${DB_FILE}.${crypto.randomBytes(4).toString('hex')}.tmp`;
   fs.writeFileSync(tmpFile, JSON.stringify(db, null, 2), 'utf8');
   fs.renameSync(tmpFile, DB_FILE);
 }
 
-/**
- * Serialized atomic mutation helper: prevents race conditions,
- * negative stock, or double stock deductions on concurrent requests.
- */
-export function mutateDatabase<T>(fn: (db: DatabaseSchema) => T | Promise<T>): Promise<T> {
-  const task = writeQueue.then(async () => {
-    const db = loadDatabase();
+// --- Unified Async Database API ---
+export async function loadDatabase(): Promise<DatabaseSchema> {
+  const mode = getStorageMode();
+  if (mode === 'postgresql') {
+    return pgLoadDatabase();
+  }
+  if (mode === 'unconfigured_vercel') {
+    // Allow read-only initial catalog view on Vercel before DATABASE_URL is connected
+    return buildInitialSeed();
+  }
+  return loadLocalDatabase();
+}
+
+export async function mutateDatabase<T>(
+  fn: (db: DatabaseSchema) => T | Promise<T>,
+): Promise<T> {
+  const mode = getStorageMode();
+  if (mode === 'postgresql') {
+    return pgMutateDatabase(fn);
+  }
+  if (mode === 'unconfigured_vercel') {
+    throw new Error(
+      'Database PostgreSQL belum dikonfigurasi di Vercel. Tambahkan DATABASE_URL pada Environment Variables proyek Vercel Anda lalu redeploy.',
+    );
+  }
+
+  const task = localWriteQueue.then(async () => {
+    const db = loadLocalDatabase();
     const snapshot = JSON.stringify(db);
     try {
       const result = await fn(db);
-      persistSync(db);
+      persistLocalSync(db);
       return result;
     } catch (error) {
-      // Roll back in-memory state if mutation threw
-      cachedDb = JSON.parse(snapshot) as DatabaseSchema;
+      cachedLocalDb = JSON.parse(snapshot) as DatabaseSchema;
       throw error;
     }
   });
-  writeQueue = task.then(
+  localWriteQueue = task.then(
     () => undefined,
     () => undefined,
   );
   return task;
 }
 
+// --- Unified Session Storage ---
+export async function saveSessionRecord(session: SessionRecord): Promise<void> {
+  const mode = getStorageMode();
+  if (mode === 'postgresql') {
+    await pgCreateSession(session);
+    return;
+  }
+  if (mode === 'unconfigured_vercel') {
+    throw new Error(
+      'Database PostgreSQL belum dikonfigurasi di Vercel. Tambahkan DATABASE_URL untuk mengaktifkan login permanen.',
+    );
+  }
+  await mutateDatabase((db) => {
+    if (!Array.isArray(db.sessions)) db.sessions = [];
+    const now = Date.now();
+    db.sessions = db.sessions.filter(
+      (s) => s.tokenHash !== session.tokenHash && new Date(s.expiresAt).getTime() > now,
+    );
+    db.sessions.push(session);
+  });
+}
+
+export async function findSessionRecord(tokenHash: string): Promise<SessionRecord | null> {
+  const mode = getStorageMode();
+  if (mode === 'postgresql') {
+    return pgFindSession(tokenHash);
+  }
+  if (mode === 'unconfigured_vercel') {
+    return null;
+  }
+  const db = loadLocalDatabase();
+  const list = Array.isArray(db.sessions) ? db.sessions : [];
+  const found = list.find(
+    (s) => s.tokenHash === tokenHash && new Date(s.expiresAt).getTime() > Date.now(),
+  );
+  return found || null;
+}
+
+export async function deleteSessionRecord(tokenHash: string): Promise<void> {
+  const mode = getStorageMode();
+  if (mode === 'postgresql') {
+    await pgDeleteSession(tokenHash);
+    return;
+  }
+  if (mode === 'unconfigured_vercel') return;
+  await mutateDatabase((db) => {
+    if (!Array.isArray(db.sessions)) return;
+    db.sessions = db.sessions.filter((s) => s.tokenHash !== tokenHash);
+  });
+}
+
+// --- Unified Media File Storage (PostgreSQL BYTEA on Vercel, disk in local preview) ---
+export async function saveMediaFile(file: MediaFileRecord): Promise<void> {
+  const mode = getStorageMode();
+  if (mode === 'postgresql') {
+    await pgSaveMediaFile(file);
+    return;
+  }
+  if (mode === 'unconfigured_vercel') {
+    throw new Error(
+      'Database PostgreSQL belum dikonfigurasi di Vercel. Tambahkan DATABASE_URL agar foto dapat disimpan permanen.',
+    );
+  }
+  ensureLocalDirs();
+  const safeName = path.basename(file.filename);
+  const resolved = path.resolve(UPLOADS_DIR, safeName);
+  if (!resolved.startsWith(UPLOADS_DIR + path.sep)) {
+    throw new Error('Nama file tidak valid.');
+  }
+  fs.writeFileSync(resolved, file.data);
+}
+
+export async function readMediaFile(filename: string): Promise<MediaFileRecord | null> {
+  const safeName = path.basename(filename);
+  if (!safeName || safeName !== filename || !/^[a-zA-Z0-9._-]+$/.test(safeName)) {
+    return null;
+  }
+
+  const mode = getStorageMode();
+  if (mode === 'postgresql') {
+    return pgReadMediaFile(safeName);
+  }
+  if (mode === 'unconfigured_vercel') {
+    return null;
+  }
+
+  const resolved = path.resolve(UPLOADS_DIR, safeName);
+  if (!resolved.startsWith(UPLOADS_DIR + path.sep) || !fs.existsSync(resolved)) {
+    return null;
+  }
+  const ext = path.extname(safeName).toLowerCase();
+  const buf = fs.readFileSync(resolved);
+  return {
+    filename: safeName,
+    mimeType: MIME_BY_EXT[ext] || 'application/octet-stream',
+    sizeBytes: buf.byteLength,
+    data: buf,
+    isPaymentProof: false,
+  };
+}
+
+export async function deleteMediaFile(filename?: string | null): Promise<void> {
+  if (!filename) return;
+  const safeName = path.basename(filename);
+  const mode = getStorageMode();
+  if (mode === 'postgresql') {
+    await pgDeleteMediaFile(safeName);
+    return;
+  }
+  if (mode === 'unconfigured_vercel') return;
+  const resolved = path.resolve(UPLOADS_DIR, safeName);
+  if (resolved.startsWith(UPLOADS_DIR + path.sep) && fs.existsSync(resolved)) {
+    fs.unlinkSync(resolved);
+  }
+}
+
+export async function checkDatabaseHealth(): Promise<{
+  mode: 'postgresql' | 'local' | 'unconfigured_vercel';
+  ok: boolean;
+  message: string;
+}> {
+  const mode = getStorageMode();
+  if (mode === 'postgresql') {
+    const res = await pgCheckHealth();
+    return {
+      mode,
+      ok: res.ok,
+      message: res.ok
+        ? 'Terhubung ke database PostgreSQL permanen.'
+        : res.error || 'Koneksi PostgreSQL bermasalah.',
+    };
+  }
+  if (mode === 'unconfigured_vercel') {
+    return {
+      mode,
+      ok: false,
+      message: 'DATABASE_URL belum diatur pada Environment Variables Vercel.',
+    };
+  }
+  return {
+    mode,
+    ok: true,
+    message: 'Berjalan dalam mode penyimpanan lokal (preview/pengembangan).',
+  };
+}
+
+// --- Pure helpers ---
 export function newId(prefix: string): string {
   return `${prefix}-${crypto.randomUUID()}`;
 }
