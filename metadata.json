@@ -1,0 +1,6 @@
+{
+  "name": "MacarolbitesKU",
+  "description": "Toko online resmi MacarolbitesKU: Risol Macalognese, Add-Ons Saus, dan Dessert Box dengan pemesanan, pembayaran, pelacakan pesanan, dan dashboard reseller/admin lengkap.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

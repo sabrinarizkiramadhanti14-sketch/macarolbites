@@ -1,0 +1,37 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Fraunces", Georgia, serif;
+  --font-sans: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --color-maroon: #6B1626;
+  --color-maroon-dark: #50101C;
+  --color-maroon-soft: #F7ECED;
+  --color-cream: #F5EFE6;
+  --color-cream-deep: #EAE0D2;
+  --color-porcelain: #FCFBF9;
+  --color-ink: #2A1F1D;
+  --color-ink-muted: #6C5D56;
+  --color-line: #E6DBD0;
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    scroll-behavior: smooth;
+    background-color: #FCFBF9;
+    color: #2A1F1D;
+  }
+
+  h1, h2, .font-display {
+    font-family: var(--font-display);
+  }
+}
+
+/* Smooth horizontal scrollbar hiding for mobile category tabs */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
